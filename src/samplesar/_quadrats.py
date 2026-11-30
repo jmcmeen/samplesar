@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 import numbers
 import warnings
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
@@ -393,7 +393,7 @@ def _offset(offset: Any) -> tuple[float, float]:
     """A grid's shift east and north, as fractions of a patch's side, from
     one number (the same both ways) or a pair; whole patches are dropped,
     since a grid shifted by one is the same grid."""
-    if isinstance(offset, str | bytes | Mapping | set | frozenset):
+    if isinstance(offset, str | bytes | Mapping | Set):
         raise ValueError(
             f"offset must be a fraction of a patch's side, or an (east, north) pair of them, "
             f"got {offset!r}."
@@ -793,17 +793,19 @@ def _offsets(offsets: Any, random: Any, seed: Any) -> list[tuple[float, float]]:
         steps = int(offsets)
         _check_count(steps * steps, f"offsets={steps} gives {steps} by {steps}, ")
         return [(i / steps, j / steps) for i in range(steps) for j in range(steps)]
-    if isinstance(offsets, str | bytes | Mapping | set | frozenset) or not isinstance(
-        offsets, Iterable
-    ):
+    if isinstance(offsets, str | bytes | Mapping | Set) or not isinstance(offsets, Iterable):
         raise ValueError(
             f"offsets must be a whole number of steps or a sequence of offsets, got {offsets!r}."
         )
-    given = list(offsets)
+    given = [
+        value.item() if isinstance(value, np.ndarray) and value.ndim == 0 else value
+        for value in offsets
+    ]
+    _check_count(len(given))
     if len(given) == 2 and all(  # noqa: PLR2004
         isinstance(value, numbers.Real) and not isinstance(value, bool) for value in given
     ):
-        east, north = (f"{float(value):g}" for value in given)
+        east, north = (repr(float(value)) for value in given)
         raise ValueError(
             f"offsets ({east}, {north}) could be one (east, north) offset or two offsets, each "
             f"the same both ways. Write [({east}, {north})] for one, or "
@@ -812,7 +814,6 @@ def _offsets(offsets: Any, random: Any, seed: Any) -> list[tuple[float, float]]:
     out = [_offset(offset) for offset in given]
     if not out:
         raise ValueError("No offsets given.")
-    _check_count(len(out))
     return out
 
 

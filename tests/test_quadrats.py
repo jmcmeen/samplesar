@@ -1,5 +1,7 @@
 """Equal-area patches as sampling units: designs.quadrats."""
 
+import warnings
+
 import matplotlib
 
 matplotlib.use("Agg")
@@ -704,12 +706,16 @@ def test_bad_offset_spread_arguments(kwargs, message):
 
 def test_two_plain_numbers_are_refused_as_offsets():
     sample = scattered(100)
-    for flat in ((0.25, 0), [0.25, 0.0], np.array([0.25, 0.0])):
+    flats = ((0.25, 0), [0.25, 0.0], np.array([0.25, 0.0]), [np.array(0.25), np.array(0.0)])
+    for flat in flats:
         with pytest.raises(
             ValueError,
-            match=r"Write \[\(0.25, 0\)\] for one, or \[\(0.25, 0.25\), \(0, 0\)\] for two",
+            match=r"Write \[\(0.25, 0.0\)\] for one, or \[\(0.25, 0.25\), \(0.0, 0.0\)\] for two",
         ):
             samplesar.designs.quadrat_offsets(sample, 30, offsets=flat)
+    # The suggested spelling keeps the value exactly.
+    with pytest.raises(ValueError, match=r"\[\(0.123456789, 0.0\)\]"):
+        samplesar.designs.quadrat_offsets(sample, 30, offsets=(0.123456789, 0))
     one = samplesar.designs.quadrat_offsets(sample, 30, offsets=[(0.25, 0)])
     assert one.offsets == ((0.25, 0.0),)
     two = samplesar.designs.quadrat_offsets(sample, 30, offsets=[(0.25, 0.25), (0, 0)])
@@ -735,8 +741,6 @@ def test_fit_spread_warns_when_every_fit_failed():
         assert spread.fit_spread().empty
     # Nothing asked for: no warning.
     quiet = samplesar.designs.quadrat_offsets(pair(), [60, 90], offsets=[0], model=None)
-    import warnings
-
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         assert quiet.fit_spread().empty
