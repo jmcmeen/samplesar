@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 import numbers
+import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -23,6 +24,7 @@ from samplesar._islands import Islands, geodesic_area
 from samplesar._sample import WGS84, Sample, point_species
 
 MAX_PATCHES = 20_000  # each is a polygon measured on the ellipsoid
+MAX_OFFSETS = 400  # each is a whole design, measured and fitted
 EDGE_PIECES = 16  # a patch's straight sides curve in longitude and latitude
 HALF_TURN = 180.0
 
@@ -42,9 +44,9 @@ def _outlines(sample: Sample, squares: np.ndarray) -> list[shapely.Geometry]:
         west, _, east, _ = outline.bounds
         if not np.all(np.isfinite(outline.bounds)) or east - west > HALF_TURN:
             raise ValueError(
-                f"A {side:g} km patch (the grid reaches up to a patch beyond the sample) "
-                "crosses the antimeridian or covers a pole, where its outline can't be drawn "
-                "in longitude and latitude. Use smaller patches."
+                f"A {side:g} km patch crosses the antimeridian or covers a pole, where its "
+                "outline can't be drawn in longitude and latitude (a grid's patches can reach "
+                "up to a patch's side beyond the sample's points). Use smaller patches."
             )
         out.append(outline)
     return out
@@ -391,9 +393,10 @@ def _offset(offset: Any) -> tuple[float, float]:
     """A grid's shift east and north, as fractions of a patch's side, from
     one number (the same both ways) or a pair; whole patches are dropped,
     since a grid shifted by one is the same grid."""
-    if isinstance(offset, str | bytes | Mapping):
+    if isinstance(offset, str | bytes | Mapping | set | frozenset):
         raise ValueError(
-            f"offset must be a fraction of a patch's side, or a pair of them, got {offset!r}."
+            f"offset must be a fraction of a patch's side, or an (east, north) pair of them, "
+            f"got {offset!r}."
         )
     if isinstance(offset, np.ndarray) and offset.ndim == 0:
         offset = offset.item()
@@ -535,7 +538,8 @@ def quadrats(
         If the sample has no points; a size isn't a positive number or two
         are the same; ``n`` isn't a positive whole number or ``seed`` isn't
         a whole number; ``offset`` isn't a finite number or a pair of
-        them, or is given with ``n``; a grid would
+        them (a set, being unordered, isn't), or is given with ``n``; a
+        grid would
         have more than 20,000 cells or ``n`` is more than that; a patch
         placed at random is larger than the sample's extent, or ``n`` of
         them don't fit without overlapping; ``min_fraction`` isn't between
@@ -716,9 +720,22 @@ class QuadratOffsets:
             offsets with a finite value), ``min``, ``q025``, ``median``,
             ``mean``, ``q975``, ``max`` and ``range`` (``max - min``).
             Empty when there was nothing to fit.
+
+        Warns
+        -----
+        UserWarning
+            If a fit was asked for but failed at every offset, so the table
+            is empty for that reason rather than because nothing was to be
+            fitted.
         """
         skip = {"offset_x", "offset_y", "n_fitted", "aicc", "converged", "at_bounds"}
         names = [c for c in self.fits.columns if c not in skip]
+        if not names and "n_fitted" in self.fits.columns:
+            warnings.warn(
+                "A fit was asked for, but the patches couldn't be fitted at any offset (too "
+                "few with observations, or all of one size); see fits['n_fitted'].",
+                stacklevel=2,
+            )
         columns = ["n", "min", "q025", "median", "mean", "q975", "max", "range"]
         rows = {name: _spread(self.fits[name].to_numpy(dtype=float)) for name in names}
         table = pd.DataFrame.from_dict(rows, orient="index", columns=columns)
@@ -762,6 +779,7 @@ def _offsets(offsets: Any, random: Any, seed: Any) -> list[tuple[float, float]]:
             raise ValueError("Give offsets or random, not both.")
         if isinstance(random, bool) or not isinstance(random, numbers.Integral) or random < 1:
             raise ValueError(f"random must be a positive whole number of offsets, got {random!r}.")
+        _check_count(int(random))
         try:
             rng = np.random.default_rng(seed)
         except (TypeError, ValueError) as err:
@@ -773,15 +791,37 @@ def _offsets(offsets: Any, random: Any, seed: Any) -> list[tuple[float, float]]:
         if offsets < 1:
             raise ValueError(f"offsets must be a positive whole number, got {offsets!r}.")
         steps = int(offsets)
+        _check_count(steps * steps, f"offsets={steps} gives {steps} by {steps}, ")
         return [(i / steps, j / steps) for i in range(steps) for j in range(steps)]
-    if isinstance(offsets, str | bytes | Mapping) or not isinstance(offsets, Iterable):
+    if isinstance(offsets, str | bytes | Mapping | set | frozenset) or not isinstance(
+        offsets, Iterable
+    ):
         raise ValueError(
             f"offsets must be a whole number of steps or a sequence of offsets, got {offsets!r}."
         )
-    out = [_offset(offset) for offset in offsets]
+    given = list(offsets)
+    if len(given) == 2 and all(  # noqa: PLR2004
+        isinstance(value, numbers.Real) and not isinstance(value, bool) for value in given
+    ):
+        east, north = (f"{float(value):g}" for value in given)
+        raise ValueError(
+            f"offsets ({east}, {north}) could be one (east, north) offset or two offsets, each "
+            f"the same both ways. Write [({east}, {north})] for one, or "
+            f"[({east}, {east}), ({north}, {north})] for two."
+        )
+    out = [_offset(offset) for offset in given]
     if not out:
         raise ValueError("No offsets given.")
+    _check_count(len(out))
     return out
+
+
+def _check_count(count: int, why: str = "") -> None:
+    if count > MAX_OFFSETS:
+        raise ValueError(
+            f"{why}{count} offsets; the most is {MAX_OFFSETS}, since each is a whole design. "
+            "Use fewer."
+        )
 
 
 def quadrat_offsets(
@@ -820,10 +860,15 @@ def quadrat_offsets(
         gives a k by k lattice of them, evenly spaced from 0 up to 1 in
         each direction (``0, 1/k, 2/k, ...``), centered grid included;
         the default is 4, so 16 grids. A sequence gives them one by one,
-        each a number or an (east, north) pair as ``offset`` takes.
+        each a number (the same east and north) or an (east, north) pair,
+        as ``offset`` takes: ``[0, 0.25, 0.5]`` is three offsets and
+        ``[(0.25, 0)]`` one. A sequence of exactly two plain numbers, such
+        as ``(0.25, 0)``, could mean either, so it is refused; write
+        ``[(0.25, 0)]`` for one offset or ``[(0.25, 0.25), (0, 0)]`` for
+        two. At most 400 offsets, each a whole design.
     random : int, optional
-        Draw this many offsets at random instead, each uniform from 0 up
-        to 1 in both directions.
+        Draw this many offsets at random instead (at most 400), each
+        uniform from 0 up to 1 in both directions.
     seed : int, optional
         Seeds the offsets drawn with ``random``, so they can be drawn
         again. Not used otherwise.
@@ -853,7 +898,8 @@ def quadrat_offsets(
     ------
     ValueError
         If ``offsets`` isn't a positive whole number or a sequence of
-        offsets, both it and ``random`` are given, ``random`` isn't a
+        offsets, is a sequence of exactly two plain numbers, or gives more
+        than 400 offsets; both it and ``random`` are given, ``random`` isn't a
         positive whole number or ``seed`` isn't a whole number; sars has
         no such model or it gives no single fit with parameters; or for
         any reason [`designs.quadrats`][samplesar.designs.quadrats] or

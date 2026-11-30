@@ -626,7 +626,9 @@ def test_offset_spread_options():
     assert all(0 <= x < 1 and 0 <= y < 1 for x, y in drawn.offsets)
     assert drawn.offsets != samplesar.designs.quadrat_offsets(sample, 30, random=5).offsets
     assert len(samplesar.designs.quadrat_offsets(sample, 30).offsets) == 16
-    unfitted = samplesar.designs.quadrat_offsets(sample, [10, 30], offsets=[0, 0.5], model=None)
+    unfitted = samplesar.designs.quadrat_offsets(
+        sample, [10, 30], offsets=[0, (0.5, 0.5)], model=None
+    )
     assert unfitted.fits.columns.tolist() == ["offset_x", "offset_y"]
     near = samplesar.designs.quadrat_offsets(sample, 30, offsets=[0.5], order="nearest")
     pd.testing.assert_frame_equal(
@@ -698,3 +700,50 @@ def test_bad_offset_spread_arguments(kwargs, message):
     kwargs = {"size_km": 30, **kwargs}
     with pytest.raises(ValueError, match=message):
         samplesar.designs.quadrat_offsets(scattered(100), **kwargs)
+
+
+def test_two_plain_numbers_are_refused_as_offsets():
+    sample = scattered(100)
+    for flat in ((0.25, 0), [0.25, 0.0], np.array([0.25, 0.0])):
+        with pytest.raises(
+            ValueError,
+            match=r"Write \[\(0.25, 0\)\] for one, or \[\(0.25, 0.25\), \(0, 0\)\] for two",
+        ):
+            samplesar.designs.quadrat_offsets(sample, 30, offsets=flat)
+    one = samplesar.designs.quadrat_offsets(sample, 30, offsets=[(0.25, 0)])
+    assert one.offsets == ((0.25, 0.0),)
+    two = samplesar.designs.quadrat_offsets(sample, 30, offsets=[(0.25, 0.25), (0, 0)])
+    assert two.offsets == ((0.25, 0.25), (0.0, 0.0))
+    # One or three plain numbers can only be offsets, each the same both ways.
+    three = samplesar.designs.quadrat_offsets(sample, 30, offsets=[0, 0.25, 0.5])
+    assert three.offsets == ((0, 0), (0.25, 0.25), (0.5, 0.5))
+
+
+def test_offsets_are_limited():
+    sample = scattered(100)
+    for kwargs in ({"offsets": 21}, {"random": 401}, {"offsets": [0.5] * 401}):
+        with pytest.raises(ValueError, match="the most is 400"):
+            samplesar.designs.quadrat_offsets(sample, 30, **kwargs)
+
+
+def test_fit_spread_warns_when_every_fit_failed():
+    # Two sizes, but one patch of each at both offsets (the centered grid
+    # twice): two rows, never enough to fit.
+    spread = samplesar.designs.quadrat_offsets(pair(), [60, 90], offsets=[0, (1, 2)])
+    assert spread.fits.columns.tolist() == ["offset_x", "offset_y", "n_fitted"]
+    with pytest.warns(UserWarning, match="couldn't be fitted at any offset"):
+        assert spread.fit_spread().empty
+    # Nothing asked for: no warning.
+    quiet = samplesar.designs.quadrat_offsets(pair(), [60, 90], offsets=[0], model=None)
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert quiet.fit_spread().empty
+
+
+def test_a_set_is_not_an_offset():
+    with pytest.raises(ValueError, match="an \\(east, north\\) pair"):
+        samplesar.designs.quadrats(scattered(), 30, offset={0.25, 0.5})
+    with pytest.raises(ValueError, match="sequence of offsets"):
+        samplesar.designs.quadrat_offsets(scattered(100), 30, offsets={0.25, 0.5, 0.75})

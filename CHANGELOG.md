@@ -15,11 +15,13 @@ All notable changes to this project are documented here. The format is based on
   `Quadrats.offset` records the shift.
 - `designs.quadrat_offsets(sample, size_km)`: makes a quadrat design at
   several grid offsets (a regular lattice, offsets you give, or offsets
-  drawn at random with `seed`), fits and accumulates each one, and returns
-  a `QuadratOffsets`: the designs, a table of fits and every accumulation
-  curve, with `fit_spread()` and `curve_spread()` giving the minimum,
-  quantiles, mean, maximum and range across offsets. A result that holds at
-  every offset doesn't depend on where the grid fell.
+  drawn at random with `seed`; at most 400), fits and accumulates each one,
+  and returns a `QuadratOffsets`: the designs, a table of fits and every
+  accumulation curve, with `fit_spread()` and `curve_spread()` giving the
+  minimum, quantiles, mean, maximum and range across offsets. A result that
+  holds at every offset doesn't depend on where the grid fell. A list of
+  exactly two plain numbers is refused, since it could be one (east, north)
+  offset or two offsets.
 
 ## [0.2.5] - 2026-11-27
 
