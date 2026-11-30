@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-11-30
+
 ### Added
 
 - `designs.quadrats(..., offset=0.0)`: shifts a grid east and north of
