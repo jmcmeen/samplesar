@@ -17,3 +17,11 @@
 ## Quadrats
 
 ::: samplesar.Quadrats
+
+## designs.quadrat_offsets
+
+::: samplesar.designs.quadrat_offsets
+
+## QuadratOffsets
+
+::: samplesar.QuadratOffsets

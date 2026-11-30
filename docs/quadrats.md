@@ -33,6 +33,47 @@ on the [regions page](islands.md) works on it: `to_frame`, `sar_data`,
 
 Each size is laid out on its own, so patches of different sizes overlap.
 
+## Where the grid falls
+
+A grid is centered on the sample, but nothing makes that placement right.
+Moved a little, its edges cut the points differently, and points that
+shared a patch fall into neighboring ones. Large patches are the most
+affected: there are few of them, and one species near an edge can change a
+patch's count. `offset` moves the grid east and north by a fraction of a
+patch's side:
+
+```python
+samplesar.designs.quadrats(sample, [5, 10, 20], offset=0.5)          # half a patch east and north
+samplesar.designs.quadrats(sample, [5, 10, 20], offset=(0.25, 0))    # a quarter of a patch east
+```
+
+The grid still covers the sample, gaining a column or row where it needs
+one. Each size moves by its own fraction, so one offset suits several
+sizes. Only the fraction counts: an offset of 1 is the centered grid again,
+and the default, 0, is the centered grid.
+
+`designs.quadrat_offsets` makes the same design at several offsets, fits
+and accumulates each one, and gives the spread. A result that holds at
+every offset owes nothing to where the grid fell.
+
+```python
+spread = samplesar.designs.quadrat_offsets(sample, [5, 10, 20, 40])   # a 4 by 4 lattice of offsets
+spread.fits             # one row per offset: offset_x, offset_y, c, z, r_squared, ...
+spread.fit_spread()     # per parameter: n, min, q025, median, mean, q975, max, range
+spread.curves           # every offset's accumulation curve
+spread.curve_spread()   # per size and number of patches: the spread of the species count
+
+samplesar.designs.quadrat_offsets(sample, 40, offsets=[0, 0.5])      # offsets you choose
+samplesar.designs.quadrat_offsets(sample, 40, random=20, seed=0)     # drawn at random
+```
+
+`offsets=k` lays the offsets out in a k by k lattice, `0, 1/k, 2/k, ...` in
+each direction, the centered grid among them. The fit is `fit`'s, one row
+per patch, so it needs several sizes (with one size, `fits` gives only the
+offsets); `model=None` skips it. A shifted grid can have more patches than
+the centered one, so `curve_spread` summarizes each number of patches over
+the offsets that reach it, and `n` says how many those are.
+
 The patches are squares on the sample's projection. On the default
 projection, which is equal-area, patches of a size all have the same area.
 If the sample has a `crs` of its own they differ as far as it distorts

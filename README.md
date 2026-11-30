@@ -187,6 +187,11 @@ patches.accumulate(10)                    # the curve from combining 10 km patch
 patches.accumulate(10, order="nearest")   # combining neighbors only
 
 scattered = samplesar.designs.quadrats(sample, [5, 10, 20], n=30, seed=1, mask=land)
+
+# How much a result depends on where the grid's edges fall: the design at
+# 16 offsets, and the spread of its fit and its curves.
+spread = samplesar.designs.quadrat_offsets(sample, [5, 10, 20, 40])
+spread.fit_spread()                       # min, mean, max, ... of c, z and R²
 ```
 
 The result is an island design whose regions are the patches, so its table,

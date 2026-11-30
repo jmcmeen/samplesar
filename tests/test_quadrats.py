@@ -465,3 +465,236 @@ def test_neighbors_can_find_more_species_than_any_patches():
     assert made.accumulate(order="nearest")["species"].tolist() == pytest.approx(
         [1.0, 2, 2, 2, 2, 2]
     )
+
+
+def pair(gap_km=20.0):
+    """Two species a set distance apart along the equator, three points each."""
+    lon = gap_km / 111.32
+    return samplesar.sources.dataframe(
+        pd.DataFrame(
+            {
+                "species": ["a", "a", "a", "b", "b", "b"],
+                "lon": [0.0, 0.0, 0.0, lon, lon, lon],
+                "lat": [0.0, 0.001, 0.002, 0.0, 0.001, 0.002],
+            }
+        )
+    )
+
+
+def test_no_offset_keeps_the_centered_grid():
+    sample = scattered()
+    made = samplesar.designs.quadrats(sample, [7, 25])
+    assert made.offset == (0.0, 0.0)
+    for zero in (0, 0.0, (0, 0), [0.0, -0.0], np.array([0.0, 0.0]), np.float64(0)):
+        same = samplesar.designs.quadrats(sample, [7, 25], offset=zero)
+        assert same.origins == made.origins
+        assert same.squares == made.squares
+        pd.testing.assert_frame_equal(same.to_frame(), made.to_frame())
+    # The origin is exactly where the centered grid puts it.
+    xy = sample.xy
+    low, high = xy.min(axis=0), xy.max(axis=0)
+    for side in (7.0, 25.0):
+        counts = (np.floor((high - low) / side) + 1).astype(np.int64)
+        assert made.origins[side] == tuple((low - (counts * side - (high - low)) / 2.0).tolist())
+
+
+def test_whole_patches_of_offset_give_the_same_grid():
+    sample = scattered()
+    made = samplesar.designs.quadrats(sample, [7, 25])
+    for whole in (1, (2, -1), [-3.0, 1.0]):
+        same = samplesar.designs.quadrats(sample, [7, 25], offset=whole)
+        assert same.offset == (0.0, 0.0)
+        assert same.squares == made.squares
+        assert {k: v.tolist() for k, v in same._members.items()} == {
+            k: v.tolist() for k, v in made._members.items()
+        }
+    # Only the fraction counts: 1.25 and -0.75 are a quarter of a patch.
+    quarter = samplesar.designs.quadrats(sample, 25, offset=(0.25, 0))
+    for same in (1.25, -0.75):
+        assert samplesar.designs.quadrats(sample, 25, offset=(same, 0)).squares == quarter.squares
+
+
+@pytest.mark.parametrize("offset", [0.5, (0.25, 0.0), (0.0, 0.9), (0.999, 0.001)])
+def test_a_shifted_grid_moves_by_its_offset_and_covers_the_sample(offset):
+    sample = scattered(150, seed=2)
+    xy = sample.xy
+    centered = samplesar.designs.quadrats(sample, [9, 25])
+    made = samplesar.designs.quadrats(sample, [9, 25], offset=offset)
+    shift = np.broadcast_to(np.asarray(offset, dtype=float), 2)
+    assert made.offset == pytest.approx(tuple(shift))
+    for side in made.sizes:
+        moved = (np.asarray(made.origins[side]) - np.asarray(centered.origins[side])) / side
+        assert np.mod(moved - shift + 0.5, 1) - 0.5 == pytest.approx([0, 0], abs=1e-9)
+        names = [name for name in made.regions if made.squares[name][0] == side]
+        members = np.concatenate([made._members[name] for name in names])
+        assert sorted(members.tolist()) == list(range(sample.n_points))
+        assert min(made.cells[name][0] for name in names) == 0
+        assert min(made.cells[name][1] for name in names) == 0
+    for name in made.regions:
+        side, x0, y0 = made.squares[name]
+        expected = [i for i, (x, y) in enumerate(xy) if x0 <= x < x0 + side and y0 <= y < y0 + side]
+        assert made._members[name].tolist() == expected
+
+
+def test_half_a_patch_of_offset_splits_two_species():
+    # The two species, 20 km apart, share the centered 30 km patch; moved
+    # half a patch east, an edge falls between them.
+    sample = pair()
+    centered = samplesar.designs.quadrats(sample, 30)
+    table = centered.to_frame()
+    assert table["n_points"].tolist() == [6]
+    assert table["species"].tolist() == [2]
+    shifted = samplesar.designs.quadrats(sample, 30, offset=(0.5, 0))
+    table = shifted.to_frame()
+    assert table["region"].tolist() == ["30 km (0, 0)", "30 km (1, 0)"]
+    assert table["n_points"].tolist() == [3, 3]
+    assert table["species"].tolist() == [1, 1]
+    assert shifted.accumulate()["species"].tolist() == pytest.approx([1.0, 2.0])
+
+
+def test_offset_spread_is_zero_where_the_grid_cannot_matter():
+    sample = scattered()
+    # Whole patches of offset are the centered grid each time.
+    spread = samplesar.designs.quadrat_offsets(sample, [10, 30, 50], offsets=[0, 1, (2, -1)])
+    assert spread.offsets == ((0.0, 0.0),) * 3
+    assert len(spread.designs) == 3
+    assert spread.fits.index.name == "offset"
+    assert {"offset_x", "offset_y", "n_fitted", "c", "z", "r_squared"} <= set(spread.fits.columns)
+    fits = spread.fit_spread()
+    assert fits.index.tolist() == ["c", "z", "r_squared"]
+    assert fits["n"].tolist() == [3, 3, 3]
+    assert fits["range"].tolist() == [0.0, 0.0, 0.0]
+    curves = spread.curve_spread()
+    assert (curves["range"] == 0).all()
+    assert (curves["n"] == 3).all()
+    # A single species is one species however the points are split.
+    lone = samplesar.sources.dataframe(
+        pd.DataFrame(
+            {"species": ["a"] * 50, "lon": np.linspace(0, 1, 50), "lat": np.linspace(0, 1, 50)}
+        )
+    )
+    spread = samplesar.designs.quadrat_offsets(lone, 30, offsets=3)
+    assert len(spread.offsets) == 9
+    assert (spread.curves["species"] == 1).all()
+    assert (spread.curve_spread()["range"] == 0).all()
+    # One size: nothing to fit, and no parameters in the table.
+    assert spread.fits.columns.tolist() == ["offset_x", "offset_y"]
+    assert spread.fit_spread().empty
+
+
+def test_offset_spread_shows_a_result_that_moves():
+    # Centered, the two species share a patch; at each shift east an edge
+    # falls between them.
+    spread = samplesar.designs.quadrat_offsets(
+        pair(), 30, offsets=[0, (0.25, 0), (0.5, 0), (0.75, 0)]
+    )
+    assert spread.offsets == ((0, 0), (0.25, 0), (0.5, 0), (0.75, 0))
+    curves = spread.curve_spread().set_index("patches")
+    assert curves.loc[1, ["n", "min", "max", "mean", "range"]].tolist() == [4, 1, 2, 1.25, 1]
+    assert curves.loc[2, ["n", "min", "max"]].tolist() == [3, 2, 2]
+    assert spread.curves.columns.tolist() == [
+        "offset",
+        "offset_x",
+        "offset_y",
+        "size_km",
+        "patches",
+        "area",
+        "species",
+    ]
+    # The fit moves too.
+    wide = samplesar.designs.quadrat_offsets(scattered(), [10, 30, 50], offsets=2)
+    z = wide.fit_spread().loc["z"]
+    assert z["range"] > 0.01
+    assert z["min"] <= z["q025"] <= z["median"] <= z["q975"] <= z["max"]
+    assert z["mean"] == pytest.approx(wide.fits["z"].mean())
+    for i, design in enumerate(wide.designs):
+        assert wide.fits.loc[i, "z"] == pytest.approx(design.fit("power").params["z"])
+        pd.testing.assert_frame_equal(
+            wide.curves[wide.curves["offset"] == i]
+            .drop(columns=["offset", "offset_x", "offset_y"])
+            .reset_index(drop=True),
+            design.accumulate(),
+        )
+
+
+def test_offset_spread_options():
+    sample = scattered()
+    drawn = samplesar.designs.quadrat_offsets(sample, 30, random=5, seed=3)
+    again = samplesar.designs.quadrat_offsets(sample, 30, random=5, seed=3)
+    assert len(drawn.offsets) == 5
+    assert drawn.offsets == again.offsets
+    assert all(0 <= x < 1 and 0 <= y < 1 for x, y in drawn.offsets)
+    assert drawn.offsets != samplesar.designs.quadrat_offsets(sample, 30, random=5).offsets
+    assert len(samplesar.designs.quadrat_offsets(sample, 30).offsets) == 16
+    unfitted = samplesar.designs.quadrat_offsets(sample, [10, 30], offsets=[0, 0.5], model=None)
+    assert unfitted.fits.columns.tolist() == ["offset_x", "offset_y"]
+    near = samplesar.designs.quadrat_offsets(sample, 30, offsets=[0.5], order="nearest")
+    pd.testing.assert_frame_equal(
+        near.curves.drop(columns=["offset", "offset_x", "offset_y"]),
+        samplesar.designs.quadrats(sample, 30, offset=0.5).accumulate(order="nearest"),
+    )
+    busy = samplesar.designs.quadrat_offsets(sample, 30, offsets=[0], min_observations=5)
+    assert busy.designs[0].offset == (0.0, 0.0)
+    pd.testing.assert_frame_equal(
+        busy.curves.drop(columns=["offset", "offset_x", "offset_y"]),
+        samplesar.designs.quadrats(sample, 30).accumulate(min_observations=5),
+    )
+
+
+def test_an_offset_that_cannot_be_fitted_is_missing():
+    # Centered, each size has one patch: two rows, too few to fit. Shifted
+    # half a patch east, each has two.
+    spread = samplesar.designs.quadrat_offsets(pair(), [30, 60], offsets=[0, (0.5, 0)])
+    assert spread.fits["n_fitted"].tolist() == [2, 4]
+    assert spread.fits["z"].isna().tolist() == [True, False]
+    assert spread.fit_spread().loc["z", "n"] == 1
+    assert spread.fit_spread().loc["z", "range"] == 0
+
+
+@pytest.mark.parametrize(
+    ("offset", "message"),
+    [
+        ("half", "fraction of a patch's side"),
+        ({0: 1}, "fraction of a patch's side"),
+        ((0.1, 0.2, 0.3), "got 3 values"),
+        ((0.1,), "got 1 values"),
+        (float("nan"), "finite"),
+        ((0.1, float("inf")), "finite"),
+        (True, "fraction of a patch's side, got True"),
+        ((0.1, "a"), "fraction of a patch's side, got 'a'"),
+    ],
+)
+def test_bad_offsets(offset, message):
+    with pytest.raises(ValueError, match=message):
+        samplesar.designs.quadrats(scattered(), 30, offset=offset)
+
+
+def test_offset_needs_a_grid():
+    with pytest.raises(ValueError, match="no grid to shift"):
+        samplesar.designs.quadrats(scattered(), 10, n=3, seed=0, offset=0.5)
+    # A whole number of patches is no shift at all.
+    assert samplesar.designs.quadrats(scattered(), 10, n=3, seed=0, offset=1).layout == "random"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"offsets": 0}, "positive whole number"),
+        ({"offsets": True}, "sequence of offsets"),
+        ({"offsets": "a"}, "sequence of offsets"),
+        ({"offsets": 2.5}, "sequence of offsets"),
+        ({"offsets": []}, "No offsets"),
+        ({"offsets": [0.1, "a"]}, "fraction of a patch's side"),
+        ({"offsets": 2, "random": 3}, "not both"),
+        ({"random": 0}, "positive whole number"),
+        ({"random": 2.0}, "positive whole number"),
+        ({"random": 2, "seed": "a"}, "seed must be"),
+        ({"model": "nope"}, "no model 'nope'"),
+        ({"order": "random"}, "order must be"),
+        ({"size_km": 0}, "positive"),
+    ],
+)
+def test_bad_offset_spread_arguments(kwargs, message):
+    kwargs = {"size_km": 30, **kwargs}
+    with pytest.raises(ValueError, match=message):
+        samplesar.designs.quadrat_offsets(scattered(100), **kwargs)
