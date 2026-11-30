@@ -13,7 +13,7 @@ from importlib.metadata import PackageNotFoundError, version
 from samplesar import designs, evaluate, plot, regions, sources, strategies
 from samplesar._islands import Islands
 from samplesar._nest import Nest
-from samplesar._quadrats import Quadrats
+from samplesar._quadrats import QuadratOffsets, Quadrats
 from samplesar._sample import Sample, hull_area
 
 try:
@@ -24,6 +24,7 @@ except PackageNotFoundError:  # running from a source tree without an install
 __all__ = [
     "Islands",
     "Nest",
+    "QuadratOffsets",
     "Quadrats",
     "Sample",
     "__version__",

@@ -3,23 +3,28 @@ or scattered, with the species counted in each."""
 
 from __future__ import annotations
 
+import math
 import numbers
-from collections.abc import Iterable, Mapping, Sequence
+import warnings
+from collections.abc import Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, field
 from functools import cached_property
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import sars
 import shapely
 from pyproj import Transformer
 from scipy.special import gammaln
 
 from samplesar._boundary import as_geometry, polygonal
+from samplesar._evaluate import _at_bounds
 from samplesar._islands import Islands, geodesic_area
 from samplesar._sample import WGS84, Sample, point_species
 
 MAX_PATCHES = 20_000  # each is a polygon measured on the ellipsoid
+MAX_OFFSETS = 400  # each is a whole design, measured and fitted
 EDGE_PIECES = 16  # a patch's straight sides curve in longitude and latitude
 HALF_TURN = 180.0
 
@@ -39,9 +44,9 @@ def _outlines(sample: Sample, squares: np.ndarray) -> list[shapely.Geometry]:
         west, _, east, _ = outline.bounds
         if not np.all(np.isfinite(outline.bounds)) or east - west > HALF_TURN:
             raise ValueError(
-                f"A {side:g} km patch (the grid reaches up to half a patch beyond the sample) "
-                "crosses the antimeridian or covers a pole, where its outline can't be drawn "
-                "in longitude and latitude. Use smaller patches."
+                f"A {side:g} km patch crosses the antimeridian or covers a pole, where its "
+                "outline can't be drawn in longitude and latitude (a grid's patches can reach "
+                "up to a patch's side beyond the sample's points). Use smaller patches."
             )
         out.append(outline)
     return out
@@ -69,12 +74,17 @@ class Quadrats(Islands):
     squares : mapping of str to (float, float, float)
         Each patch's side and the x and y of its lower left corner, in km
         on the sample's projection.
+    offset : (float, float)
+        How far a grid is shifted east and north from centered on the
+        sample, as fractions of a patch's side from 0 up to 1; ``(0, 0)``
+        for a centered grid and for patches placed at random.
     """
 
     layout: str = "grid"
     squares: Mapping[str, tuple[float, float, float]] = field(default_factory=dict)
     cells: Mapping[str, tuple[int, int]] = field(default_factory=dict)
     origins: Mapping[float, tuple[float, float]] = field(default_factory=dict)
+    offset: tuple[float, float] = (0.0, 0.0)
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -379,10 +389,51 @@ def _sizes(size_km: Any) -> list[float]:
     return out
 
 
-def _grid(side: float, low: np.ndarray, high: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """The cells of a grid centered on an extent, covering it with room to
-    spare on every side: its origin, and each cell's (col, row)."""
+def _offset(offset: Any) -> tuple[float, float]:
+    """A grid's shift east and north, as fractions of a patch's side, from
+    one number (the same both ways) or a pair; whole patches are dropped,
+    since a grid shifted by one is the same grid."""
+    if isinstance(offset, str | bytes | Mapping | Set):
+        raise ValueError(
+            f"offset must be a fraction of a patch's side, or an (east, north) pair of them, "
+            f"got {offset!r}."
+        )
+    if isinstance(offset, np.ndarray) and offset.ndim == 0:
+        offset = offset.item()
+    pair = [offset, offset] if not isinstance(offset, Iterable) else list(offset)
+    if len(pair) != 2:  # noqa: PLR2004
+        raise ValueError(
+            f"offset must be one fraction or a pair of them (east, north), got {len(pair)} values."
+        )
+    out = []
+    for value in pair:
+        if isinstance(value, bool) or not isinstance(value, numbers.Real):
+            raise ValueError(f"An offset must be a fraction of a patch's side, got {value!r}.")
+        shift = float(value)
+        if not np.isfinite(shift):
+            raise ValueError(f"An offset must be a finite number, got {value!r}.")
+        shift -= math.floor(shift)
+        # A shift a rounding error below 1 is a shift of 0.
+        out.append(0.0 if shift >= 1.0 else shift + 0.0)
+    return out[0], out[1]
+
+
+def _grid(
+    side: float, low: np.ndarray, high: np.ndarray, offset: tuple[float, float] = (0.0, 0.0)
+) -> tuple[np.ndarray, np.ndarray]:
+    """The cells of a grid over an extent: centered on it, with room to
+    spare on every side, then shifted east and north by ``offset`` (in
+    patches) and extended to cover it still. Gives its origin, and each
+    cell's (col, row)."""
     across = np.floor((high - low) / side) + 1.0
+    if any(offset):
+        centered = low - (across * side - (high - low)) / 2.0
+        origin = centered + np.asarray(offset) * side
+        # Move back whole patches until the grid starts at or before the
+        # sample's lowest point, then count the cells up to its highest.
+        origin = origin + np.floor((low - origin) / side) * side
+        origin = np.where(origin > low, origin - side, origin)
+        across = np.floor((high - origin) / side) + 1.0
     total = float(across[0]) * float(across[1])
     if not total <= MAX_PATCHES:
         raise ValueError(
@@ -390,7 +441,8 @@ def _grid(side: float, low: np.ndarray, high: np.ndarray) -> tuple[np.ndarray, n
             f"cells; the most is {MAX_PATCHES}. Use larger patches, or place some at random (n)."
         )
     counts = across.astype(np.int64)
-    origin = low - (counts * side - (high - low)) / 2.0
+    if not any(offset):
+        origin = low - (counts * side - (high - low)) / 2.0
     cols, rows = np.meshgrid(np.arange(counts[0]), np.arange(counts[1]), indexing="ij")
     return origin, np.column_stack([cols.ravel(), rows.ravel()])
 
@@ -411,6 +463,7 @@ def quadrats(
     seed: int | None = None,
     mask: Any = None,
     min_fraction: float = 0.5,
+    offset: float | tuple[float, float] = 0.0,
 ) -> Quadrats:
     """Divide a sample among square patches of equal size.
 
@@ -457,6 +510,18 @@ def quadrats(
         With a mask, leave out a patch with less than this share of its
         area within it, rather than count it as a small patch. A patch
         wholly outside the mask is always left out.
+    offset : float or (float, float)
+        Shifts a grid east and north of centered, as a fraction of a
+        patch's side: ``0.5`` moves every cell edge half a patch east and
+        half a patch north, and ``(0.25, 0)`` a quarter of a patch east.
+        The grid still covers the sample, gaining a column or row where it
+        needs one. Each size moves by its own fraction, so one offset
+        suits several sizes. A whole number of patches gives the same grid
+        as none (only the fraction is kept), and the default, 0, keeps the
+        grid centered. Where the cell edges fall decides which points
+        share a patch, most of all for large patches;
+        [`designs.quadrat_offsets`][samplesar.designs.quadrat_offsets]
+        measures how much a result depends on it.
 
     Returns
     -------
@@ -472,7 +537,9 @@ def quadrats(
     ValueError
         If the sample has no points; a size isn't a positive number or two
         are the same; ``n`` isn't a positive whole number or ``seed`` isn't
-        a whole number; a grid would
+        a whole number; ``offset`` isn't a finite number or a pair of
+        them (a set, being unordered, isn't), or is given with ``n``; a
+        grid would
         have more than 20,000 cells or ``n`` is more than that; a patch
         placed at random is larger than the sample's extent, or ``n`` of
         them don't fit without overlapping; ``min_fraction`` isn't between
@@ -490,6 +557,10 @@ def quadrats(
     >>> patches = samplesar.designs.quadrats(  # doctest: +SKIP
     ...     sample, [5, 10, 20], n=30, seed=1, mask=land
     ... )
+
+    The grid moved half a patch east and north:
+
+    >>> shifted = samplesar.designs.quadrats(sample, [5, 10, 20], offset=0.5)  # doctest: +SKIP
     """
     if not isinstance(sample, Sample):
         raise ValueError(f"quadrats needs a Sample, got {type(sample).__name__}.")
@@ -501,6 +572,11 @@ def quadrats(
             raise ValueError(f"n must be a positive whole number of patches, got {n!r}.")
         if n > MAX_PATCHES:
             raise ValueError(f"n is {n}; the most patches of a size is {MAX_PATCHES}.")
+    shift = _offset(offset)
+    if n is not None and any(shift):
+        raise ValueError(
+            "offset shifts a grid; patches placed at random (n) have no grid to shift."
+        )
     if isinstance(min_fraction, bool) or not isinstance(min_fraction, numbers.Real):
         raise ValueError(f"min_fraction must be a number from 0 to 1, got {min_fraction!r}.")
     if not 0 <= min_fraction <= 1:
@@ -521,7 +597,7 @@ def quadrats(
     origins: dict[float, tuple[float, float]] = {}
     for side in sides:
         if n is None:
-            origin, grid = _grid(side, low, high)
+            origin, grid = _grid(side, low, high, shift)
             corners = np.column_stack([np.full(len(grid), side), origin + grid * side])
             origins[side] = (float(origin[0]), float(origin[1]))
             for (col, row), square, outline in zip(
@@ -576,4 +652,319 @@ def quadrats(
         squares=squares,
         cells=cells,
         origins=origins,
+        offset=shift,
+    )
+
+
+def _spread(values: np.ndarray) -> dict[str, float]:
+    """How a quantity varies across offsets: ``n`` (finite values), ``min``,
+    ``q025``, ``median``, ``mean``, ``q975``, ``max`` and ``range``."""
+    values = values[np.isfinite(values)]
+    if len(values) == 0:
+        return {"n": 0} | dict.fromkeys(
+            ("min", "q025", "median", "mean", "q975", "max", "range"), np.nan
+        )
+    return {
+        "n": len(values),
+        "min": float(values.min()),
+        "q025": float(np.quantile(values, 0.025)),
+        "median": float(np.median(values)),
+        "mean": float(values.mean()),
+        "q975": float(np.quantile(values, 0.975)),
+        "max": float(values.max()),
+        "range": float(values.max() - values.min()),
+    }
+
+
+@dataclass(frozen=True, eq=False)
+class QuadratOffsets:
+    """One quadrat design laid out at several grid offsets, and how much
+    its result moves with them.
+
+    Made by [`designs.quadrat_offsets`][samplesar.designs.quadrat_offsets].
+
+    Attributes
+    ----------
+    offsets : tuple of (float, float)
+        The grids' shifts east and north, as fractions of a patch's side.
+    designs : tuple of Quadrats
+        The design at each offset, in the same order.
+    fits : pd.DataFrame
+        One row per offset, indexed by ``offset`` (its position in
+        ``offsets``): ``offset_x`` and ``offset_y``, ``n_fitted`` (the
+        patches fitted), the model's parameters (``c`` and ``z`` for the
+        power model), ``r_squared``, ``aicc``, ``converged`` and
+        ``at_bounds``, as [`evaluate.compare`][samplesar.evaluate.compare]
+        gives them. An offset whose patches can't be fitted (too few with
+        observations) has missing values. With one patch size, or no
+        model, there is nothing to fit, and only the offsets are given.
+    curves : pd.DataFrame
+        Every offset's accumulation curve from
+        [`Quadrats.accumulate`][samplesar.Quadrats.accumulate]: ``offset``,
+        ``offset_x``, ``offset_y``, ``size_km``, ``patches``, ``area``
+        (km²) and ``species``.
+    """
+
+    offsets: tuple[tuple[float, float], ...]
+    designs: tuple[Quadrats, ...]
+    fits: pd.DataFrame
+    curves: pd.DataFrame
+
+    def fit_spread(self) -> pd.DataFrame:
+        """How the fit varies across offsets.
+
+        Returns
+        -------
+        pd.DataFrame
+            One row per parameter and for ``r_squared``: ``n`` (the
+            offsets with a finite value), ``min``, ``q025``, ``median``,
+            ``mean``, ``q975``, ``max`` and ``range`` (``max - min``).
+            Empty when there was nothing to fit.
+
+        Warns
+        -----
+        UserWarning
+            If a fit was asked for but failed at every offset, so the table
+            is empty for that reason rather than because nothing was to be
+            fitted.
+        """
+        skip = {"offset_x", "offset_y", "n_fitted", "aicc", "converged", "at_bounds"}
+        names = [c for c in self.fits.columns if c not in skip]
+        if not names and "n_fitted" in self.fits.columns:
+            warnings.warn(
+                "A fit was asked for, but the patches couldn't be fitted at any offset (too "
+                "few with observations, or all of one size); see fits['n_fitted'].",
+                stacklevel=2,
+            )
+        columns = ["n", "min", "q025", "median", "mean", "q975", "max", "range"]
+        rows = {name: _spread(self.fits[name].to_numpy(dtype=float)) for name in names}
+        table = pd.DataFrame.from_dict(rows, orient="index", columns=columns)
+        return table.astype({"n": int})
+
+    def curve_spread(self) -> pd.DataFrame:
+        """How the accumulation curve varies across offsets.
+
+        The number of patches of a size can differ between offsets (a
+        shifted grid can gain a column or row, and patches without
+        observations are left out), so each number of patches is
+        summarized over the offsets that reach it.
+
+        Returns
+        -------
+        pd.DataFrame
+            One row per size and number of patches: ``size_km``,
+            ``patches``, ``n`` (the offsets with that many patches or
+            more), ``area`` (their mean combined area, km²), and the
+            spread of their species counts: ``min``, ``q025``, ``median``,
+            ``mean``, ``q975``, ``max`` and ``range`` (``max - min``).
+        """
+        rows = []
+        for (side, k), group in self.curves.groupby(["size_km", "patches"], sort=True):
+            stats = _spread(group["species"].to_numpy(dtype=float))
+            rows.append(
+                {
+                    "size_km": side,
+                    "patches": k,
+                    "n": stats.pop("n"),
+                    "area": float(group["area"].mean()),
+                    **stats,
+                }
+            )
+        return pd.DataFrame(rows)
+
+
+def _offsets(offsets: Any, random: Any, seed: Any) -> list[tuple[float, float]]:
+    if random is not None:
+        if offsets is not None:
+            raise ValueError("Give offsets or random, not both.")
+        if isinstance(random, bool) or not isinstance(random, numbers.Integral) or random < 1:
+            raise ValueError(f"random must be a positive whole number of offsets, got {random!r}.")
+        _check_count(int(random))
+        try:
+            rng = np.random.default_rng(seed)
+        except (TypeError, ValueError) as err:
+            raise ValueError(f"seed must be a whole number or None, got {seed!r}.") from err
+        return [_offset(tuple(pair)) for pair in rng.uniform(size=(int(random), 2)).tolist()]
+    if offsets is None:
+        offsets = 4
+    if isinstance(offsets, numbers.Integral) and not isinstance(offsets, bool):
+        if offsets < 1:
+            raise ValueError(f"offsets must be a positive whole number, got {offsets!r}.")
+        steps = int(offsets)
+        _check_count(steps * steps, f"offsets={steps} gives {steps} by {steps}, ")
+        return [(i / steps, j / steps) for i in range(steps) for j in range(steps)]
+    if isinstance(offsets, str | bytes | Mapping | Set) or not isinstance(offsets, Iterable):
+        raise ValueError(
+            f"offsets must be a whole number of steps or a sequence of offsets, got {offsets!r}."
+        )
+    given = [
+        value.item() if isinstance(value, np.ndarray) and value.ndim == 0 else value
+        for value in offsets
+    ]
+    _check_count(len(given))
+    if len(given) == 2 and all(  # noqa: PLR2004
+        isinstance(value, numbers.Real) and not isinstance(value, bool) for value in given
+    ):
+        east, north = (repr(float(value)) for value in given)
+        raise ValueError(
+            f"offsets ({east}, {north}) could be one (east, north) offset or two offsets, each "
+            f"the same both ways. Write [({east}, {north})] for one, or "
+            f"[({east}, {east}), ({north}, {north})] for two."
+        )
+    out = [_offset(offset) for offset in given]
+    if not out:
+        raise ValueError("No offsets given.")
+    return out
+
+
+def _check_count(count: int, why: str = "") -> None:
+    if count > MAX_OFFSETS:
+        raise ValueError(
+            f"{why}{count} offsets; the most is {MAX_OFFSETS}, since each is a whole design. "
+            "Use fewer."
+        )
+
+
+def quadrat_offsets(
+    sample: Sample,
+    size_km: float | Sequence[float],
+    offsets: int | Sequence[float | tuple[float, float]] | None = None,
+    random: int | None = None,
+    seed: int | None = None,
+    model: str | None = "power",
+    order: str = "any",
+    min_observations: int = 1,
+    mask: Any = None,
+    min_fraction: float = 0.5,
+) -> QuadratOffsets:
+    """Lay out a quadrat grid at several offsets, and see how much the
+    result depends on where the cell edges fall.
+
+    A grid of [`designs.quadrats`][samplesar.designs.quadrats] is centered
+    on the sample, but nothing makes that placement right: moved a little,
+    its edges cut the points differently, and points that shared a patch
+    fall into neighboring ones. Large patches are the most affected, since
+    there are few of them and one species near an edge can change a
+    patch's count. This makes the same design at several offsets, fits
+    and accumulates each one, and gives the spread: a result that holds at
+    every offset owes nothing to the grid's placement.
+
+    Parameters
+    ----------
+    sample : Sample
+        The observations.
+    size_km : float or sequence of float
+        The side of a patch, in km, or several, as for
+        [`designs.quadrats`][samplesar.designs.quadrats].
+    offsets : int or sequence, optional
+        Which offsets, as fractions of a patch's side. A whole number k
+        gives a k by k lattice of them, evenly spaced from 0 up to 1 in
+        each direction (``0, 1/k, 2/k, ...``), centered grid included;
+        the default is 4, so 16 grids. A sequence gives them one by one,
+        each a number (the same east and north) or an (east, north) pair,
+        as ``offset`` takes: ``[0, 0.25, 0.5]`` is three offsets and
+        ``[(0.25, 0)]`` one. A sequence of exactly two plain numbers, such
+        as ``(0.25, 0)``, could mean either, so it is refused; write
+        ``[(0.25, 0)]`` for one offset or ``[(0.25, 0.25), (0, 0)]`` for
+        two. At most 400 offsets, each a whole design.
+    random : int, optional
+        Draw this many offsets at random instead (at most 400), each
+        uniform from 0 up to 1 in both directions.
+    seed : int, optional
+        Seeds the offsets drawn with ``random``, so they can be drawn
+        again. Not used otherwise.
+    model : str or None
+        The sars model fitted to each design's patches, one row per patch,
+        as [`Quadrats.fit`][samplesar.Quadrats.fit] does; ``None`` fits
+        nothing. With a single size there is nothing to fit either.
+    order : {"any", "nearest"}
+        Passed to [`Quadrats.accumulate`][samplesar.Quadrats.accumulate].
+    min_observations : int
+        Leave out patches with fewer observations than this, from the fits
+        and the curves alike.
+    mask : polygon, optional
+        As for [`designs.quadrats`][samplesar.designs.quadrats].
+    min_fraction : float
+        As for [`designs.quadrats`][samplesar.designs.quadrats].
+
+    Returns
+    -------
+    QuadratOffsets
+        The offsets, the design and fit at each, and their accumulation
+        curves; [`fit_spread`][samplesar.QuadratOffsets.fit_spread] and
+        [`curve_spread`][samplesar.QuadratOffsets.curve_spread] summarize
+        how they vary.
+
+    Raises
+    ------
+    ValueError
+        If ``offsets`` isn't a positive whole number or a sequence of
+        offsets, is a sequence of exactly two plain numbers, or gives more
+        than 400 offsets; both it and ``random`` are given, ``random`` isn't a
+        positive whole number or ``seed`` isn't a whole number; sars has
+        no such model or it gives no single fit with parameters; or for
+        any reason [`designs.quadrats`][samplesar.designs.quadrats] or
+        [`Quadrats.accumulate`][samplesar.Quadrats.accumulate] gives.
+
+    Examples
+    --------
+    >>> spread = samplesar.designs.quadrat_offsets(sample, [5, 10, 20, 40])  # doctest: +SKIP
+    >>> spread.fit_spread().loc["z"]  # doctest: +SKIP
+    >>> spread.curve_spread()  # doctest: +SKIP
+
+    Twenty grids shifted at random:
+
+    >>> spread = samplesar.designs.quadrat_offsets(  # doctest: +SKIP
+    ...     sample, [10, 40], random=20, seed=0
+    ... )
+    """
+    shifts = _offsets(offsets, random, seed)
+    if order not in ("any", "nearest"):
+        raise ValueError(f"order must be 'any' or 'nearest', got {order!r}")
+    func = None
+    if model is not None:
+        func = getattr(sars, f"sar_{model}", None)
+        if not callable(func):
+            raise ValueError(f"sars has no model {model!r} (no sars.sar_{model})")
+    designs = tuple(
+        quadrats(sample, size_km, mask=mask, min_fraction=min_fraction, offset=shift)
+        for shift in shifts
+    )
+    fit_rows: list[dict[str, Any]] = []
+    curve_parts = []
+    for i, (shift, design) in enumerate(zip(shifts, designs, strict=True)):
+        row: dict[str, Any] = {"offset": i, "offset_x": shift[0], "offset_y": shift[1]}
+        if func is not None and len(design.sizes) > 1:
+            row["n_fitted"] = len(design.sar_data(min_observations))
+            try:
+                fit = design.fit(model, min_observations)  # type: ignore[arg-type]
+            except ValueError:
+                fit = None  # too few patches with observations at this offset
+            if fit is not None:
+                if not hasattr(fit, "params"):
+                    raise ValueError(
+                        f"sars.sar_{model} returns {type(fit).__name__}, not a single fit "
+                        "with parameters; choose a single model such as 'power'."
+                    )
+                row.update(
+                    {
+                        **fit.params,
+                        "r_squared": fit.r_squared,
+                        "aicc": fit.aicc,
+                        "converged": fit.converged,
+                        "at_bounds": _at_bounds(fit),
+                    }
+                )
+        fit_rows.append(row)
+        curve = design.accumulate(order=order, min_observations=min_observations)
+        curve.insert(0, "offset_y", shift[1])
+        curve.insert(0, "offset_x", shift[0])
+        curve.insert(0, "offset", i)
+        curve_parts.append(curve)
+    fits = pd.DataFrame(fit_rows).set_index("offset")
+    return QuadratOffsets(
+        offsets=tuple(shifts),
+        designs=designs,
+        fits=fits,
+        curves=pd.concat(curve_parts, ignore_index=True),
     )
